@@ -21,13 +21,29 @@ function fixture() {
     selectPanel(panel) { navigation.abort(); state.panel = panel },
     beginNavigation() { navigation.abort(); navigation = new AbortController(); return navigation.signal },
   }
-  const navigate = id => { state.current = id; layout.selectPanel(null) }
+  const sidebar = new Set()
+  const observers = new Map()
+  const publish = id => { for (const listener of observers.get(id) ?? []) listener() }
+  const navigate = id => {
+    const previous = state.current
+    state.current = id
+    layout.selectPanel(null)
+    publish(previous)
+    publish(id)
+  }
   const retention = id => {
     const retainedBy = {}
     if (state.current === id) retainedBy.mainView = 1
+    if (sidebar.has(id)) retainedBy.sidebarView = 1
     if (state.owners.has(id)) retainedBy.workspaceOperation = 1
     return { referenceCount: Object.keys(retainedBy).length, retainedBy }
   }
+  state.setSidebar = (id, retained) => {
+    if (retained) sidebar.add(id)
+    else sidebar.delete(id)
+    publish(id)
+  }
+  state.subscribers = id => observers.get(id)?.size ?? 0
   let menu, requestStore
   const ctx = {
     effect: install => install(),
@@ -42,7 +58,15 @@ function fixture() {
       register(entry) { if (entry.name === 'shell.overlay') requestStore = entry.inject().hooks.deleteRequest },
     },
     sessions: {
-      retainInfo: id => ({ getSnapshot: () => retention(id) }),
+      retainInfo: id => ({
+        getSnapshot: () => retention(id),
+        subscribe(listener) {
+          if (!observers.has(id)) observers.set(id, new Set())
+          const listeners = observers.get(id)
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+      }),
       list: { getSnapshot: () => ({ ids: Object.keys(rows), byId: rows }) },
       refresh() { state.refreshes++; for (const id of committed) delete rows[id] },
     },
@@ -70,7 +94,7 @@ function fixture() {
     return Response.json(result)
   }
   const load = ({ factory }) => factory(name => { assert.equal(name, 'react'); return {} }).apply(ctx)
-  runInNewContext(source, { window: { __ModuleLoader__: { load } }, fetch }, { filename: 'client.js' })
+  runInNewContext(source, { window: { __ModuleLoader__: { load } }, fetch, setTimeout, clearTimeout }, { filename: 'client.js' })
   state.open = id => menu.resolve({ sessionId: id, displayTitle: rows[id].title }).find(item => item.id === 'delete').run()
   state.request = () => requestStore.getSnapshot()
   state.navigate = navigate
@@ -178,6 +202,71 @@ test('a reference acquired during release blocks the host delete and restores th
   assert.equal(f.current, 'A')
   assert.deepEqual(f.closed, ['A'])
   assert.deepEqual(f.deletions, [])
+})
+
+test('a background target that becomes current before confirmation closes only its own view', async () => {
+  const f = fixture()
+  await f.open('B')
+  const request = f.request()
+  f.navigate('B')
+  await request.confirm()
+  assert.deepEqual(f.closed, ['B'])
+  assert.deepEqual(f.deletions, [['B', 0]])
+})
+
+test('an unselected sidebar finishing unmount allows deleting its row without moving the current view', async () => {
+  const f = fixture()
+  f.setSidebar('B', true)
+  await f.open('B')
+  assert.equal(f.request().messageKey, 'dialog.message')
+  const finishing = f.request().confirm()
+  assert.equal(f.subscribers('B'), 1)
+  assert.deepEqual(f.deletions, [])
+  f.setSidebar('B', false)
+  await finishing
+  assert.deepEqual(f.deletions, [['B', 0]])
+  assert.deepEqual(f.closed, [])
+  assert.equal(f.current, 'A')
+  assert.equal(f.subscribers('B'), 0)
+})
+
+test('reopening the target immediately after sidebar release prevents deletion', async () => {
+  const f = fixture()
+  f.setSidebar('A', true)
+  const closed = Promise.withResolvers()
+  f.afterClose = closed.resolve
+  await f.open('A')
+  const finishing = f.request().confirm()
+  await closed.promise
+  assert.equal(f.subscribers('A'), 1)
+  f.setSidebar('A', false)
+  f.navigate('A')
+  await finishing
+  assert.equal(f.request().failure, 'toast.retained')
+  assert.equal(f.current, 'A')
+  assert.deepEqual(f.deletions, [])
+  assert.equal(f.subscribers('A'), 0)
+})
+
+test('a retained sidebar tab keeps its session, restores the selection, and allows retry after release', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const f = fixture()
+  f.setSidebar('A', true)
+  const closed = Promise.withResolvers()
+  f.afterClose = closed.resolve
+  await f.open('A')
+  const finishing = f.request().confirm()
+  await closed.promise
+  assert.equal(f.subscribers('A'), 1)
+  t.mock.timers.runAll()
+  await finishing
+  assert.equal(f.request().failure, 'toast.sidebarRetained')
+  assert.equal(f.current, 'A')
+  assert.deepEqual(f.deletions, [])
+  assert.equal(f.subscribers('A'), 0)
+  f.setSidebar('A', false)
+  await f.request().confirm()
+  assert.deepEqual(f.deletions, [['A', 0]])
 })
 
 for (const switched of [false, true]) {

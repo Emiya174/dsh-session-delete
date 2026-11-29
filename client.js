@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
       en: {
         'menu.delete': 'Delete session',
         'dialog.title': 'Delete session?',
-        'dialog.message': 'Delete "{title}"? The local session log will be permanently removed and cannot be restored.',
+        'dialog.message': 'Permanently delete the local session log for "{title}"? If this session is open, its view will close first. This cannot be undone.',
         'dialog.closeAndDelete': 'Close "{title}" and permanently delete its local session log? This cannot be undone.',
         'dialog.delete': 'Delete',
         'dialog.deleting': 'Deleting…',
@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
         'toast.closingFailed': 'The session did not close cleanly. Try again after it has closed.',
         'toast.deleteInProgress': 'Deletion is already in progress for this session.',
         'toast.retained': 'Another view or operation in this window is using this session. Close that view or wait for the operation to finish, then try again.',
+        'toast.sidebarRetained': 'The right sidebar is still using this session. Cancel, close any open tabs in this session’s right sidebar, then try again.',
         'toast.locked': 'Another DSH process is writing this session. Close it before deleting this session.',
         'toast.notFound': 'The session log was not found.',
         'toast.unsupported': 'This storage backend does not support deleting sessions.',
@@ -38,7 +39,7 @@ window.__ModuleLoader__.load({
       zh: {
         'menu.delete': '删除会话',
         'dialog.title': '删除会话？',
-        'dialog.message': '删除「{title}」？将永久删除本地会话日志，且无法恢复。',
+        'dialog.message': '永久删除「{title}」的本地会话日志？如果这条会话正在打开，会先关闭它的视图。此操作无法撤销。',
         'dialog.closeAndDelete': '将先关闭「{title}」，再永久删除本地会话日志。此操作无法撤销。',
         'dialog.delete': '删除',
         'dialog.deleting': '正在删除…',
@@ -53,22 +54,42 @@ window.__ModuleLoader__.load({
         'toast.closingFailed': '会话关闭时出错。请在会话关闭后重试。',
         'toast.deleteInProgress': '正在删除这条会话。',
         'toast.retained': '本窗口还有其他视图或操作正在使用这条会话。请关闭相应视图，或等操作结束后重试。',
+        'toast.sidebarRetained': '右侧栏仍在使用这条会话。请点「取消」，关闭这条会话右侧栏中打开的标签页，再重试。',
         'toast.locked': '另一个 DSH 进程正在写入该会话，请先关闭它后再删除。',
         'toast.notFound': '未找到该会话日志。',
         'toast.unsupported': '当前存储后端不支持删除会话。',
       },
     }
 
-    // A Client reference belongs to the view that acquired it. In the pinned
-    // DSH release the Workspace's clearMain() is the same synchronous close
-    // used by Archive. It clears the saved selection and releases its own ref.
+    const refusal = (code) => Object.assign(new Error(code), { code })
+
+    // The sidebar owns a reference even when collapsed. Its last mounted root
+    // releases it after the selection changes. An open tab can keep it longer.
+    async function waitForSidebarRelease(retention) {
+      const { promise, resolve, reject } = Promise.withResolvers()
+      const check = () => {
+        const { referenceCount, retainedBy } = retention.getSnapshot()
+        if (referenceCount === 0) resolve()
+        else if (referenceCount !== retainedBy.sidebarView) reject(refusal('view-in-use'))
+      }
+      const unsubscribe = retention.subscribe(check)
+      const timeout = setTimeout(() => reject(refusal('sidebar-in-use')), 3000)
+      try {
+        check()
+        await promise
+      } finally {
+        unsubscribe()
+        clearTimeout(timeout)
+      }
+    }
+
     async function prepareDeletion(ctx, sessionId, call) {
       const retention = ctx.sessions.retainInfo(sessionId)
-      const refusal = (code) => Object.assign(new Error(code), { code })
       const isCurrent = () => {
         const { referenceCount, retainedBy } = retention.getSnapshot()
-        if (referenceCount === 0) return false
-        if (referenceCount === 1 && retainedBy.mainView === 1
+        const sidebarCount = retainedBy.sidebarView ?? 0
+        if (referenceCount === sidebarCount) return false
+        if (retainedBy.mainView === 1 && referenceCount === 1 + sidebarCount
           && ctx.uiWorkspace.mainReference?.sessionId === sessionId
           && typeof ctx.uiWorkspace.clearMain === 'function') return true
         throw refusal('view-in-use')
@@ -77,27 +98,32 @@ window.__ModuleLoader__.load({
         const info = await call('inspect', sessionId)
         if (info.deletable !== true) throw refusal(info.reason)
       }
+      const deleteAfterRelease = async () => {
+        if (retention.getSnapshot().referenceCount > 0) await waitForSidebarRelease(retention)
+        // A new owner can arrive between the zero-count notification and this continuation.
+        if (retention.getSnapshot().referenceCount !== 0) throw refusal('view-in-use')
+        return call('delete', sessionId)
+      }
 
       await inspect()
       return {
         current: isCurrent(),
         async confirm() {
-          // Activity, the selected row and its other owners can all change
-          // while the dialog is open or the Host is answering the preflight.
           if (isCurrent()) await inspect()
-          if (!isCurrent()) return call('delete', sessionId)
+          if (!isCurrent()) return deleteAfterRelease()
 
           const panel = ctx.layout.panelInfo.getSnapshot().activePanelId
+          // This is the pinned Workspace's archive navigation step. Each view
+          // then releases its own reference, including the sidebar after unmount.
           ctx.uiWorkspace.clearMain()
           if (panel !== null) ctx.layout.selectPanel(panel)
           const navigation = ctx.layout.beginNavigation()
           try {
-            if (retention.getSnapshot().referenceCount !== 0) throw refusal('view-in-use')
-            return await call('delete', sessionId)
+            return await deleteAfterRelease()
           } catch (error) {
             // A definite refusal leaves the target intact. Restore it only if
             // the user has not navigated elsewhere since we closed the view.
-            if (!navigation.aborted && ['view-in-use', 'session-running', 'session-scheduled', 'session-live', 'session-locked'].includes(error?.code)
+            if (!navigation.aborted && ['view-in-use', 'sidebar-in-use', 'session-running', 'session-scheduled', 'session-live', 'session-locked'].includes(error?.code)
               && ctx.sessions.list.getSnapshot().byId[sessionId] !== undefined) {
               ctx.uiWorkspace.openSession(sessionId)
               if (panel !== null) ctx.layout.selectPanel(panel)
@@ -207,6 +233,7 @@ window.__ModuleLoader__.load({
 
         const failureKey = (reason) => {
           if (reason === 'view-in-use') return 'toast.retained'
+          if (reason === 'sidebar-in-use') return 'toast.sidebarRetained'
           if (reason === 'session-live') return 'toast.live'
           if (reason === 'session-running') return 'toast.running'
           if (reason === 'session-scheduled') return 'toast.scheduled'
