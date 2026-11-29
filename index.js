@@ -52,7 +52,16 @@ async function artifactDirectory(persistence, snapshot, sessionId) {
   return directory
 }
 
+async function activityRefusal(ctx, sessionId) {
+  const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, async () => [])
+  if (activity.length === 0) return undefined
+  return activity.every(item => item.kind === 'schedule') ? 'session-scheduled' : 'session-running'
+}
+
 async function inspect(ctx, sessionId, signal) {
+  if (ctx.sessionPersistence.name !== 'session-persistence-jsonl') return { deletable: false, reason: 'unsupported-backend' }
+  const reason = await activityRefusal(ctx, sessionId)
+  if (reason) return { deletable: false, reason }
   const live = liveSession(ctx, sessionId)
   if (live.reason) return { deletable: false, reason: live.reason }
   if (live.close) return { deletable: true }
@@ -87,8 +96,8 @@ async function deleteSession(ctx, sessionId, signal) {
   const persistence = ctx.sessionPersistence
   if (persistence.name !== 'session-persistence-jsonl') return failure('unsupported-backend')
 
-  const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, async () => [])
-  if (activity.length > 0) return failure('session-running')
+  const reason = await activityRefusal(ctx, sessionId)
+  if (reason) return failure(reason)
 
   const before = await persistence.stat(sessionId, { signal })
   const directory = before?.location ? await artifactDirectory(persistence, before, sessionId) : undefined
@@ -124,6 +133,8 @@ async function deleteSession(ctx, sessionId, signal) {
   try {
     const locked = await persistence.stat(sessionId, { signal })
     if (!locked || await artifactDirectory(persistence, locked, sessionId) !== target) return failure('unsafe-path')
+    const latestReason = await activityRefusal(ctx, sessionId)
+    if (latestReason) return failure(latestReason)
     if (ctx.sessions.get(sessionId) !== undefined) return failure('session-live')
     signal.throwIfAborted()
     await removeArtifacts(target)

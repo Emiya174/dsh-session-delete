@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
         'menu.delete': 'Delete session',
         'dialog.title': 'Delete session?',
         'dialog.message': 'Delete "{title}"? The local session log will be permanently removed and cannot be restored.',
+        'dialog.closeAndDelete': 'Close "{title}" and permanently delete its local session log? This cannot be undone.',
         'dialog.delete': 'Delete',
         'dialog.deleting': 'Deleting…',
         'dialog.cancel': 'Cancel',
@@ -26,9 +27,10 @@ window.__ModuleLoader__.load({
         'toast.failed': 'Could not delete the session.',
         'toast.live': 'DSH could not close this session here. Close the client or feature that owns it, then try again.',
         'toast.running': 'This session has active work. Stop it or wait for it to finish before deleting.',
+        'toast.scheduled': 'Pause the scheduled tasks that use this session before deleting it.',
         'toast.closingFailed': 'The session did not close cleanly. Try again after it has closed.',
         'toast.deleteInProgress': 'Deletion is already in progress for this session.',
-        'toast.retained': 'This session is open in a view. Switch to another session before deleting it.',
+        'toast.retained': 'Another view or operation in this window is using this session. Close that view or wait for the operation to finish, then try again.',
         'toast.locked': 'Another DSH process is writing this session. Close it before deleting this session.',
         'toast.notFound': 'The session log was not found.',
         'toast.unsupported': 'This storage backend does not support deleting sessions.',
@@ -37,6 +39,7 @@ window.__ModuleLoader__.load({
         'menu.delete': '删除会话',
         'dialog.title': '删除会话？',
         'dialog.message': '删除「{title}」？将永久删除本地会话日志，且无法恢复。',
+        'dialog.closeAndDelete': '将先关闭「{title}」，再永久删除本地会话日志。此操作无法撤销。',
         'dialog.delete': '删除',
         'dialog.deleting': '正在删除…',
         'dialog.cancel': '取消',
@@ -46,13 +49,63 @@ window.__ModuleLoader__.load({
         'toast.failed': '删除会话失败。',
         'toast.live': '此处无法关闭这条会话。请关闭管理它的客户端或功能，再试一次。',
         'toast.running': '这条会话还有任务在运行。请先停止任务，或等它结束后再删除。',
+        'toast.scheduled': '有定时任务会向这条会话发送消息。请先暂停相应的定时任务，再删除会话。',
         'toast.closingFailed': '会话关闭时出错。请在会话关闭后重试。',
         'toast.deleteInProgress': '正在删除这条会话。',
-        'toast.retained': '该会话正在界面中打开，请先切换到其他会话后再删除。',
+        'toast.retained': '本窗口还有其他视图或操作正在使用这条会话。请关闭相应视图，或等操作结束后重试。',
         'toast.locked': '另一个 DSH 进程正在写入该会话，请先关闭它后再删除。',
         'toast.notFound': '未找到该会话日志。',
         'toast.unsupported': '当前存储后端不支持删除会话。',
       },
+    }
+
+    // A Client reference belongs to the view that acquired it. In the pinned
+    // DSH release the Workspace's clearMain() is the same synchronous close
+    // used by Archive. It clears the saved selection and releases its own ref.
+    async function prepareDeletion(ctx, sessionId, call) {
+      const retention = ctx.sessions.retainInfo(sessionId)
+      const refusal = (code) => Object.assign(new Error(code), { code })
+      const isCurrent = () => {
+        const { referenceCount, retainedBy } = retention.getSnapshot()
+        if (referenceCount === 0) return false
+        if (referenceCount === 1 && retainedBy.mainView === 1
+          && ctx.uiWorkspace.mainReference?.sessionId === sessionId
+          && typeof ctx.uiWorkspace.clearMain === 'function') return true
+        throw refusal('view-in-use')
+      }
+      const inspect = async () => {
+        const info = await call('inspect', sessionId)
+        if (info.deletable !== true) throw refusal(info.reason)
+      }
+
+      await inspect()
+      return {
+        current: isCurrent(),
+        async confirm() {
+          // Activity, the selected row and its other owners can all change
+          // while the dialog is open or the Host is answering the preflight.
+          if (isCurrent()) await inspect()
+          if (!isCurrent()) return call('delete', sessionId)
+
+          const panel = ctx.layout.panelInfo.getSnapshot().activePanelId
+          ctx.uiWorkspace.clearMain()
+          if (panel !== null) ctx.layout.selectPanel(panel)
+          const navigation = ctx.layout.beginNavigation()
+          try {
+            if (retention.getSnapshot().referenceCount !== 0) throw refusal('view-in-use')
+            return await call('delete', sessionId)
+          } catch (error) {
+            // A definite refusal leaves the target intact. Restore it only if
+            // the user has not navigated elsewhere since we closed the view.
+            if (!navigation.aborted && ['view-in-use', 'session-running', 'session-scheduled', 'session-live', 'session-locked'].includes(error?.code)
+              && ctx.sessions.list.getSnapshot().byId[sessionId] !== undefined) {
+              ctx.uiWorkspace.openSession(sessionId)
+              if (panel !== null) ctx.layout.selectPanel(panel)
+            }
+            throw error
+          }
+        },
+      }
     }
 
     /** Small store for the one open confirmation request. */
@@ -60,7 +113,7 @@ window.__ModuleLoader__.load({
       let value = null
       const listeners = new Set()
       return {
-        get: () => value,
+        getSnapshot: () => value,
         set(next) {
           value = next
           for (const listener of listeners) listener()
@@ -92,103 +145,71 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['contextMenus', 'sessions', 'locale', 'slots', 'remoteAccess'],
+      inject: ['contextMenus', 'sessions', 'uiWorkspace', 'layout', 'locale', 'slots', 'remoteAccess'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'session-delete: dictionaries')
         const t = ctx.locale.bind(NS)
         const requestStore = createRequestStore()
+        let latestMenuRequest = 0
 
+        const dangerInk = 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 75%, var(--dsw-alias-label-primary))'
         const styles = {
-          backdrop: {
-            position: 'fixed', inset: 0, zIndex: 10000, display: 'flex',
-            alignItems: 'center', justifyContent: 'center', padding: '24px',
-            background: 'var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.32))',
+          dialog: {
+            width: 'min(420px, calc(100% - 48px))', boxSizing: 'border-box', padding: 0, margin: 'auto',
+            borderRadius: '12px', border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
+            boxShadow: '0 16px 48px var(--dsw-alias-bg-mask-2)', font: 'inherit',
           },
-          card: {
-            width: 'min(420px, 100%)', boxSizing: 'border-box', padding: '20px 22px 18px',
-            borderRadius: '12px', border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1))',
-            background: 'var(--dsw-alias-bg-overlay, #fff)', color: 'var(--dsw-alias-label-primary, #111)',
-            boxShadow: '0 16px 48px var(--dsw-alias-bg-mask-2, rgba(0, 0, 0, 0.2))',
-            fontFamily: 'inherit',
-          },
+          card: { padding: '20px 22px 18px', overflowWrap: 'anywhere' },
           title: { margin: '0 0 10px', fontSize: '16px', fontWeight: 600, lineHeight: 1.4 },
-          message: { margin: '0 0 20px', fontSize: '14px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary, #555)' },
+          message: { margin: '0 0 20px', fontSize: '14px', lineHeight: 1.6 },
           footer: { display: 'flex', justifyContent: 'flex-end', gap: '8px' },
-          secondary: {
-            padding: '7px 14px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1))',
+          button: {
+            padding: '7px 14px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l4)',
             background: 'transparent', color: 'inherit', font: 'inherit', cursor: 'pointer',
-          },
-          danger: {
-            padding: '7px 14px', borderRadius: '8px', border: '1px solid transparent',
-            background: 'var(--dsw-alias-state-error-primary, #c0392b)', color: '#fff',
-            font: 'inherit', cursor: 'pointer',
           },
         }
 
-        /** Confirmation dialog rendered through the frame overlay slot. */
-        function ConfirmDialog() {
-          const request = React.useSyncExternalStore(
-            requestStore.subscribe, requestStore.get, requestStore.get,
-          )
-          const [busy, setBusy] = React.useState(false)
-          const [failure, setFailure] = React.useState(null)
-          const cancelRef = React.useRef(null)
-          React.useEffect(() => {
-            setFailure(null)
-            if (request !== null) cancelRef.current?.focus()
-          }, [request])
-          React.useEffect(() => {
-            if (request === null) return undefined
-            const onKeyDown = (event) => {
-              if (event.key === 'Escape' && !busy) {
-                event.preventDefault()
-                requestStore.set(null)
-              }
-            }
-            document.addEventListener('keydown', onKeyDown)
-            return () => document.removeEventListener('keydown', onKeyDown)
-          }, [request, busy])
-          if (request === null) return null
-          const close = () => { if (!busy) requestStore.set(null) }
-          const confirm = async () => {
-            if (busy) return
-            setBusy(true)
-            setFailure(null)
-            try {
-              const message = await request.onConfirm()
-              if (message) setFailure(message)
-              else requestStore.set(null)
-            } catch {
-              setFailure(t('toast.failed'))
-            } finally {
-              setBusy(false)
-            }
-          }
-          return React.createElement('div', {
-            style: styles.backdrop,
-            onMouseDown: (event) => { if (event.target === event.currentTarget) close() },
-          }, React.createElement('div', {
-            role: 'dialog',
-            'aria-modal': 'true',
-            'aria-labelledby': 'session-delete-title',
-            style: styles.card,
-            onMouseDown: (event) => { event.stopPropagation() },
+        function ConfirmDialog({ useDeleteRequest }) {
+          const request = useDeleteRequest(value => value)
+          return request && React.createElement(Confirmation, { key: request.id, request })
+        }
+
+        function Confirmation({ request }) {
+          const dialogRef = React.useRef(null)
+          React.useLayoutEffect(() => {
+            const dialog = dialogRef.current
+            // A native modal traps focus and returns it to the previous control.
+            // Cancel is its first focusable element.
+            dialog.showModal()
+            return () => dialog.close()
+          }, [])
+          return React.createElement('dialog', {
+            ref: dialogRef, style: styles.dialog, className: 'dsh-session-delete-dialog',
+            'aria-labelledby': 'session-delete-title', 'aria-describedby': 'session-delete-message',
+            'aria-busy': request.busy,
+            onCancel: event => { event.preventDefault(); request.cancel() },
+            onClick: event => { if (event.target === event.currentTarget) request.cancel() },
           },
-          React.createElement('h2', { id: 'session-delete-title', style: styles.title }, t('dialog.title')),
-          React.createElement('p', { style: styles.message }, t('dialog.message', { title: request.title })),
-          failure && React.createElement('p', { role: 'alert', style: styles.message }, failure),
-          React.createElement('div', { style: styles.footer },
-            React.createElement('button', {
-              ref: cancelRef, type: 'button', style: styles.secondary, disabled: busy, onClick: close,
-            }, t('dialog.cancel')),
-            React.createElement('button', {
-              type: 'button', style: styles.danger, disabled: busy, onClick: () => { void confirm() },
-            }, busy ? t('dialog.deleting') : t('dialog.delete')))))
+          React.createElement('style', null, '.dsh-session-delete-dialog::backdrop { background: var(--dsw-alias-bg-mask-1); }'),
+          React.createElement('div', { style: styles.card },
+            React.createElement('h2', { id: 'session-delete-title', style: styles.title }, t('dialog.title')),
+            React.createElement('p', { id: 'session-delete-message', style: styles.message }, t(request.messageKey, { title: request.title })),
+            request.failure && React.createElement('p', { role: 'alert', style: { ...styles.message, color: dangerInk } }, request.failure),
+            React.createElement('div', { style: styles.footer },
+              React.createElement('button', {
+                type: 'button', style: styles.button, disabled: request.busy, onClick: request.cancel,
+              }, t('dialog.cancel')),
+              React.createElement('button', {
+                type: 'button', style: { ...styles.button, color: dangerInk }, disabled: request.busy, onClick: request.confirm,
+              }, request.busy ? t('dialog.deleting') : t('dialog.delete')))))
         }
 
         const failureKey = (reason) => {
+          if (reason === 'view-in-use') return 'toast.retained'
           if (reason === 'session-live') return 'toast.live'
           if (reason === 'session-running') return 'toast.running'
+          if (reason === 'session-scheduled') return 'toast.scheduled'
           if (reason === 'session-close-failed') return 'toast.closingFailed'
           if (reason === 'delete-in-progress') return 'toast.deleteInProgress'
           if (reason === 'session-locked') return 'toast.locked'
@@ -225,56 +246,59 @@ window.__ModuleLoader__.load({
           return result.value
         }
 
-        const messageOf = (error) => {
-          const key = failureKey(error?.code)
-          return key === 'toast.failed' ? t('toast.failed') : t(key)
-        }
-
-        const isRetained = (sessionId) => ctx.sessions.retainInfo(sessionId).getSnapshot().referenceCount > 0
-
-        /**
-         * Open the confirmation dialog for one Session.
-         * @param target - captured Session row identity and display title.
-         */
-        const requestDelete = async (target) => {
-          if (isRetained(target.sessionId)) {
-            ctx.contextMenus.notify(t('toast.retained'), false)
-            return
-          }
+        /** Open a confirmation for the exact row that supplied the menu action. */
+        const requestDelete = async ({ sessionId, displayTitle }) => {
+          if (requestStore.getSnapshot()?.busy) return
+          const id = ++latestMenuRequest
+          requestStore.set(null)
+          let deletion
           try {
-            const info = await call('inspect', target.sessionId)
-            if (info.deletable !== true) {
-              ctx.contextMenus.notify(t(failureKey(info.reason)), false)
-              return
-            }
+            deletion = await prepareDeletion(ctx, sessionId, call)
           } catch (error) {
-            ctx.contextMenus.notify(messageOf(error), false)
+            if (id === latestMenuRequest) ctx.contextMenus.notify(t(failureKey(error?.code)), false)
             return
           }
-          requestStore.set({
-            sessionId: target.sessionId,
-            title: target.displayTitle || t('session.untitled'),
-            onConfirm: async () => {
-              if (isRetained(target.sessionId)) return t('toast.retained')
+          if (id !== latestMenuRequest) return
+
+          const rows = ctx.sessions.list.getSnapshot().byId
+          const title = displayTitle || t('session.untitled')
+          const ambiguous = !rows[sessionId]?.title || rows[sessionId].blank
+            || Object.values(rows).some(row => row.id !== sessionId && (row.title === title || row.displayTitle === title))
+          const canAct = () => {
+            const current = requestStore.getSnapshot()
+            return current?.id === id && !current.busy
+          }
+          const request = {
+            id, busy: false, failure: null,
+            title: ambiguous && title !== sessionId ? `${title} · ${sessionId}` : title,
+            messageKey: deletion.current ? 'dialog.closeAndDelete' : 'dialog.message',
+            cancel() { if (canAct()) requestStore.set(null) },
+            async confirm() {
+              if (!canAct()) return
+              requestStore.set({ ...request, busy: true })
               try {
-                await call('delete', target.sessionId)
+                await deletion.confirm()
               } catch (error) {
-                return messageOf(error)
+                requestStore.set({ ...request, failure: t(failureKey(error?.code)) })
+                return
               }
               try {
                 await ctx.sessions.refresh()
               } catch {
-                // Deletion already completed. The user can refresh the page if needed.
+                // The deletion already committed. The catalog may still be catching up.
               }
-              const listed = ctx.sessions.list.getSnapshot().ids.includes(target.sessionId)
-              ctx.contextMenus.notify(listed ? t('toast.deletedPending') : t('toast.deleted'), !listed)
+              requestStore.set(null)
+              const listed = ctx.sessions.list.getSnapshot().ids.includes(sessionId)
+              ctx.contextMenus.notify(t(listed ? 'toast.deletedPending' : 'toast.deleted'), !listed)
             },
-          })
+          }
+          requestStore.set(request)
         }
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
           id: 'session-delete.confirm',
+          inject: () => ({ hooks: { deleteRequest: requestStore } }),
         }, ConfirmDialog))
         ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
           name: 'contextMenu.icon',
@@ -299,7 +323,7 @@ window.__ModuleLoader__.load({
               danger: true,
               separatorBefore: true,
               afterContent: true,
-              run: () => { void requestDelete(target) },
+              run: () => requestDelete(target),
             }]
           },
         }), 'session-delete: session context menu')

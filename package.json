@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-delete-live",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "engines": {
     "dsh": "0.2.2-rc.5"
@@ -35,6 +35,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-context-menu",
         "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale"
       ]

@@ -61,8 +61,14 @@ try {
     assert.deepEqual((await call('inspect', id)).value, { deletable: true })
     const stopReporting = ctx.on('workspace/session-activity', async ({ sessionId }, next) =>
       sessionId === id ? [{ kind: 'turn' }] : next())
+    assert.deepEqual((await call('inspect', id)).value, { deletable: false, reason: 'session-running' })
     assert.equal((await call('delete', id)).error.code, 'session-running')
     stopReporting()
+    const stopSchedule = ctx.on('workspace/session-activity', async ({ sessionId }, next) =>
+      sessionId === id ? [{ kind: 'schedule' }] : next())
+    assert.equal((await call('inspect', id)).value.reason, 'session-scheduled')
+    assert.equal((await call('delete', id)).error.code, 'session-scheduled')
+    stopSchedule()
     assert.ok(ctx.sessions.get(id))
     assert.equal((await call('delete', foreign)).error.code, 'session-live')
     assert.ok(ctx.sessions.get(foreign))
@@ -87,6 +93,12 @@ try {
     } finally {
       await writer.close()
     }
+    let activityChecks = 0
+    const lateSchedule = ctx.on('workspace/session-activity', async ({ sessionId }, next) =>
+      sessionId === other && ++activityChecks > 1 ? [{ kind: 'schedule' }] : next())
+    assert.equal((await call('delete', other)).error.code, 'session-scheduled')
+    assert.ok(await ctx.sessionPersistence.stat(other))
+    lateSchedule()
     assert.equal((await call('delete', other)).ok, true)
     assert.equal(await ctx.sessionPersistence.stat(other), undefined)
     console.log('DSH JSONL integration passed: live, cold, blank, active, foreign owner, writer held, and repeated deletion')
